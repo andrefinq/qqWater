@@ -885,6 +885,10 @@ static volatile bool stop_requested = false;
 static volatile bool skip_requested = false;
 static volatile int32_t num_cycles_per_day = 10; // configuravel pelo app, persistido na NVS
 static volatile int32_t purge_cycle_minutes = 1;  // purga do Ciclo A/B, persistido na NVS
+// Pular ciclo B: usa so o tanque 1 (A -> espera -> A ...). Para manutencao,
+// ex.: rele/valvula V2 com defeito. Persistido na NVS para que uma queda de
+// energia nao religue o ciclo B sozinha.
+static volatile bool skip_cycle_b = false;
 static volatile uint32_t total_cycles = 0;        // ciclos A/B completos desde o boot
 static volatile double total_water_in_m3 = 0.0;   // agua estimada que entrou (poco -> tanque)
 static auto_state_t auto_state = AUTO_OFF;
@@ -1346,6 +1350,11 @@ static void load_totals_from_nvs(void)
     if (err == ESP_OK && !set_purge_cycle_minutes((int32_t)purge_min)) {
         ESP_LOGW(TAG, "Tempo de purga na NVS fora da faixa, mantendo %d min", (int)purge_cycle_minutes);
     }
+    uint8_t skip_b = 0;
+    if (nvs_get_u8(handle, "skip_b", &skip_b) == ESP_OK) {
+        skip_cycle_b = (skip_b != 0);
+        if (skip_cycle_b) ESP_LOGW(TAG, "Ciclo B DESATIVADO (opcao 'Pular ciclo B' ligada)");
+    }
     err = nvs_get_u8(handle, "auto_en", &auto_en);
     if (err == ESP_OK) {
         // Nao entra em ST_START_FILL aqui diretamente - so restaura a flag.
@@ -1513,7 +1522,8 @@ static bool restore_auto_state_from_nvs(void)
             tanks_ok = tank_high(2);
             break;
         default:    // ST_START_WAIT, A_WAIT, B_WAIT: os dois tanques cheios
-            tanks_ok = tank_high(1) && tank_high(2);
+            // Com o ciclo B desativado o tanque 2 pode estar em qualquer nivel.
+            tanks_ok = tank_high(1) && (skip_cycle_b || tank_high(2));
             break;
     }
     if (!tanks_ok) {
@@ -1551,6 +1561,18 @@ static bool restore_auto_state_from_nvs(void)
     ESP_LOGW(TAG, "Retomando o estado %d apos reinicio - faltam %d min de espera",
              (int)s, (int)(remain_ms / 60000));
     return true;
+}
+
+static void save_skip_b_to_nvs(bool en)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open("qqwater", NVS_READWRITE, &handle) != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao abrir NVS para gravar skip_b");
+        return;
+    }
+    nvs_set_u8(handle, "skip_b", en ? 1 : 0);
+    nvs_commit(handle);
+    nvs_close(handle);
 }
 
 // Usado no toggle manual e sempre que o sistema muda auto_enabled sozinho
@@ -1653,9 +1675,18 @@ static void automation_task(void *arg)
                 }
                 break;
             case ST_START_DECANT:
-                if (elapsed_ms() >= DECANT_MS) enter_state(ST_START_FILL2);
+                if (elapsed_ms() >= DECANT_MS) {
+                    // Ciclo B desativado: nao enche o tanque 2 (precisa da V2).
+                    enter_state(skip_cycle_b ? ST_START_WAIT : ST_START_FILL2);
+                }
                 break;
             case ST_START_FILL2:
+                if (skip_cycle_b) {
+                    // Ligaram "pular ciclo B" no meio do enchimento: para a
+                    // bomba na hora (V2 pode estar travada fechada).
+                    enter_state(ST_START_WAIT);
+                    break;
+                }
                 if (start_fill_already_full) {
                     enter_state(ST_START_WAIT);
                     break;
@@ -1694,9 +1725,15 @@ static void automation_task(void *arg)
                 }
                 break;
             case A_WAIT:
-                if (watchdog_expired()) enter_state(B_DECANT);
+                if (watchdog_expired()) enter_state(skip_cycle_b ? A_DECANT : B_DECANT);
                 break;
             case B_DECANT:
+                if (skip_cycle_b) {
+                    // Ciclo B desativado (inclusive se ligaram durante a
+                    // decantacao ou se a retomada caiu aqui): volta ao A.
+                    enter_state(A_DECANT);
+                    break;
+                }
                 if (elapsed_ms() >= DECANT_MS) enter_state(B_PURGE);
                 break;
             case B_PURGE:
@@ -1705,9 +1742,26 @@ static void automation_task(void *arg)
                 break;
             case B_DRAIN:
                 check_watchdog_fault();
-                if (tank_low(2) || !sensor_available(MIDX_T2_BAIXO)) enter_state(B_FILL);
+                if (tank_low(2) || !sensor_available(MIDX_T2_BAIXO)) {
+                    if (skip_cycle_b) {
+                        // Esvaziou o tanque 2 mas nao vai reencher (sem V2).
+                        b2_start_pending = false;
+                        relay_write(IDX_V4, false);
+                        relay_write(IDX_V5, false);
+                        relay_write(IDX_B2, false);
+                        enter_state(B_WAIT);
+                    } else {
+                        enter_state(B_FILL);
+                    }
+                }
                 break;
             case B_FILL:
+                if (skip_cycle_b) {
+                    // Ligaram "pular ciclo B" durante o enchimento do tanque 2:
+                    // desliga bomba 1 e V2 ja (B_WAIT faz isso) e segue para o A.
+                    enter_state(B_WAIT);
+                    break;
+                }
                 check_dryrun();
                 check_watchdog_fault();
                 if (tank_high(2)) {
@@ -2250,6 +2304,10 @@ static const char index_html[] =
 ".limitwarn{max-width:420px;margin:0 auto 14px;padding:10px;border-radius:8px;background:#5c4a1f;"
 "color:#ffe5b3;font-size:12px;text-align:center;}"
 ".limitwarn.hidden{display:none;}"
+".skipbar{max-width:420px;margin:0 auto 10px;display:flex;align-items:center;gap:8px;font-size:13px;}"
+".skipwarn{max-width:420px;margin:0 auto 14px;padding:10px;border-radius:8px;background:#5c4a1f;"
+"color:#ffe5b3;font-size:12px;text-align:center;}"
+".skipwarn.hidden{display:none;}"
 ".totalsbar{max-width:420px;margin:0 auto 14px;display:grid;grid-template-columns:repeat(2, minmax(0, 1fr));gap:10px;}"
 ".totalbox{padding:12px;border-radius:10px;background:#1a232e;text-align:center;min-width:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:4px;}"
 ".totalbox b{display:block;font-size:20px;color:#e8eef5;line-height:1.1;}"
@@ -2327,6 +2385,13 @@ static const char index_html[] =
 "<button id='skipBtn' onclick='skipStep()'>Pular Etapa</button>"
 "<button id='stopBtn' onclick='stopSystem()'>Parar Sistema</button>"
 "</div>"
+"<div class='skipbar'>"
+"<label class='switch'><input type='checkbox' id='skipBToggle' onchange='toggleSkipB(this.checked)'>"
+"<span class='slider'></span></label>"
+"<span>Pular ciclo B (usar so o tanque 1)</span>"
+"</div>"
+"<div class='skipwarn hidden' id='skipWarn'>Ciclo B desativado: o sistema opera so com o tanque 1. "
+"O tanque 2 nao e enchido.</div>"
 "<div class='cyclesbar'>"
 "<span>Ciclos por dia:</span>"
 "<input type='number' id='cyclesInput' min='1' max='28' value='9' onchange='setCycles(this.value)'>"
@@ -2465,6 +2530,12 @@ static const char index_html[] =
 "  await api('/api/config/cycles?n='+n);"
 "  refresh();"
 "}"
+"async function toggleSkipB(checked){"
+"  if(checked && !confirm('Pular o ciclo B? O sistema passa a usar so o tanque 1 (V2 nao sera acionada).')){"
+"    document.getElementById('skipBToggle').checked=false; return; }"
+"  await api('/api/config/skip_b?state='+(checked?1:0));"
+"  refresh();"
+"}"
 "async function setPurgeCycle(min){"
 "  await api('/api/config/purge_cycle?min='+min);"
 "  refresh();"
@@ -2538,6 +2609,8 @@ static const char index_html[] =
 "    cyclesInfo.textContent='('+d.estimated_m3_day.toFixed(1)+' m3/dia consumido)';"
 "    limitWarn.classList.toggle('hidden', !d.over_limit);"
 "    if(document.activeElement!==purgeCycleInput){ purgeCycleInput.value=d.purge_cycle_min; }"
+"    document.getElementById('skipBToggle').checked=!!d.skip_b;"
+"    document.getElementById('skipWarn').classList.toggle('hidden',!d.skip_b);"
 "    if(document.activeElement!==tank1VolInput){ tank1VolInput.value=d.tank1_volume_m3; }"
 "    if(document.activeElement!==tank2VolInput){ tank2VolInput.value=d.tank2_volume_m3; }"
 "    if(document.activeElement!==purgeVolInput){ purgeVolInput.value=d.purge_volume_m3; }"
@@ -3303,6 +3376,7 @@ static esp_err_t status_get_handler(httpd_req_t *req)
                      "\"debug_mode\":%s,\"state_total_ms\":%lld,\"state_remaining_ms\":%lld,"
                      "\"num_cycles\":%d,\"estimated_m3_day\":%.1f,\"estimated_produced_m3_day\":%.1f,"
                      "\"over_limit\":%s,"
+                     "\"skip_b\":%s,"
                      "\"purge_cycle_min\":%d,\"tank1_volume_m3\":%.2f,\"tank2_volume_m3\":%.2f,"
                      "\"purge_volume_m3\":%.2f,"
                      "\"total_cycles\":%lu,\"total_water_in_m3\":%.1f,\"flow\":[",
@@ -3317,6 +3391,7 @@ static esp_err_t status_get_handler(httpd_req_t *req)
                      estimated_consumed_daily_m3(),
                      estimated_produced_daily_m3(),
                      (estimated_consumed_daily_m3() > DAILY_LIMIT_M3) ? "true" : "false",
+                     skip_cycle_b ? "true" : "false",
                      (int)purge_cycle_minutes,
                      tank1_volume_m3,
                      tank2_volume_m3,
@@ -3444,6 +3519,27 @@ static esp_err_t config_cycles_get_handler(httpd_req_t *req)
     }
     save_settings_to_nvs();
 
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+}
+
+// /api/config/skip_b?state=0|1
+static esp_err_t config_skip_b_get_handler(httpd_req_t *req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    char query[32], val[8];
+    int state = -1;
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "state", val, sizeof(val)) == ESP_OK) {
+        state = atoi(val);
+    }
+    if (state != 0 && state != 1) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_send(req, "parametro invalido", HTTPD_RESP_USE_STRLEN);
+    }
+    skip_cycle_b = (state == 1);
+    save_skip_b_to_nvs(skip_cycle_b);
+    ESP_LOGW(TAG, "Pular ciclo B -> %s", skip_cycle_b ? "LIGADO (so tanque 1)" : "desligado");
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
 }
@@ -3665,6 +3761,8 @@ static httpd_handle_t start_webserver(void)
         httpd_register_uri_handler(server, &debug_set_uri);
         httpd_register_uri_handler(server, &cycles_uri);
         httpd_register_uri_handler(server, &purge_cyc_uri);
+        httpd_uri_t skip_b_uri     = { .uri = "/api/config/skip_b", .method = HTTP_GET, .handler = config_skip_b_get_handler };
+        httpd_register_uri_handler(server, &skip_b_uri);
         httpd_register_uri_handler(server, &tank_vol_uri);
         httpd_register_uri_handler(server, &purge_vol_uri);
         httpd_register_uri_handler(server, &totals_reset_uri);
